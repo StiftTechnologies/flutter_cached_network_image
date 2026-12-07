@@ -1,3 +1,23 @@
+## [4.1.1] - 2026-12-01
+
+* Update the example app to Gradle 9.9.2 and Android Gradle Plugin 9.3.1 so it builds on Flutter 3.50.
+
+## [4.1.0] - 2026-11-11
+
+* Allow `evictFromCache` to match `minFrameDuration` and custom cache keys when evicting memory entries.
+* Add opt-in `minFrameDuration` to `CachedNetworkImage` and `CachedNetworkImageProvider` for animated images, including GIF, WebP and APNG. The default `null` preserves codec timing.
+* Pass `Duration(milliseconds: 100)` to match browser timing for frames of 10ms or less. Longer frames retain their codec duration, and smaller settings never shorten a frame.
+
+## [4.0.7] - 2026-11-10
+
+* Bump `flutter_cache_manager` to `^3.5.0`
+
+## [4.0.6] - 2026-10-29
+
+* Animated images no longer leak decoded frames or codecs when removed, including when released from the image cache
+* A newer refreshed image is no longer replaced by an older pending refresh
+* Refreshed images appear after playback finishes or resumes, without cutting a displayed animation frame short
+
 ## [4.0.5] - 2026-10-17
 
 * Stop decoding a static image again each time a listener is re-added, which blanked images on web (Firefox and Safari) after navigating back to a route
