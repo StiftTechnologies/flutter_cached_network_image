@@ -9,24 +9,35 @@ import 'package:flutter/scheduler.dart';
 double get timeDilation => _timeDilation;
 double _timeDilation = 1;
 
+// Browsers commonly treat animated image delays of 10ms or less as 100ms.
+// This threshold selects short frames; the opt-in minimum is caller-provided.
+const Duration _browserZeroDelayThreshold = Duration(milliseconds: 10);
+
 /// An ImageStreamCompleter with support for loading multiple images.
 class MultiImageStreamCompleter extends ImageStreamCompleter {
   /// The constructor to create an MultiImageStreamCompleter. The [codec]
   /// should be a stream with the images that should be shown. The
   /// [chunkEvents] should indicate the [ImageChunkEvent]s of the first image
   /// to show.
+  ///
+  /// Takes ownership of every codec delivered on [codec]; do not reuse them
+  /// elsewhere. Replaced codecs, codecs held at disposal, and late results
+  /// are disposed by this completer.
   MultiImageStreamCompleter({
     required Stream<ui.Codec> codec,
     required this._scale,
+    this.minFrameDuration,
     String? debugLabel,
     Stream<ImageChunkEvent>? chunkEvents,
     InformationCollector? informationCollector,
   }) : _informationCollector = informationCollector {
     this.debugLabel = debugLabel;
-    codec.listen(
+    _codecSubscription = codec.listen(
       (event) {
-        if (_timer != null) {
-          _nextImageCodec = event;
+        if (_disposed) {
+          event.dispose();
+        } else if (_timer != null) {
+          _replacePendingCodec(event);
         } else {
           _handleCodecReady(event);
         }
@@ -57,6 +68,17 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     }
   }
 
+  /// {@template cached_network_image.minFrameDuration}
+  /// Minimum duration for short frames in animated images (GIF, WebP and APNG).
+  ///
+  /// Frames with a codec duration of 10ms or less are displayed for the greater
+  /// of their codec duration and this value. Longer frames keep their codec
+  /// duration. Defaults to null, which preserves all codec durations.
+  /// Pass `const Duration(milliseconds: 100)` to match browser timing for short
+  /// frames. Values at or below 10ms never shorten a frame.
+  /// {@endtemplate}
+  final Duration? minFrameDuration;
+
   ui.Codec? _codec;
   ui.Codec? _nextImageCodec;
   final double _scale;
@@ -73,31 +95,32 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
   int _framesEmitted = 0;
   bool _isDecoding = false;
   Timer? _timer;
+  StreamSubscription<ui.Codec>? _codecSubscription;
   StreamSubscription<ImageChunkEvent>? _chunkSubscription;
 
   // Used to guard against registering multiple _handleAppFrame callbacks for the same frame.
   bool _frameCallbackScheduled = false;
 
-  /// We must avoid disposing a completer if it never had a listener, even
-  /// if all [keepAlive] handles get disposed.
-  bool __hadAtLeastOneListener = false;
-
-  bool __disposed = false;
+  // Guards asynchronous work after the base class invokes onDisposed.
+  bool _disposed = false;
 
   void _switchToNewCodec() {
     _timer = null;
     _handleCodecReady(_nextImageCodec!);
-    _nextImageCodec = null;
   }
 
   void _handleCodecReady(ui.Codec codec) {
+    // Every activation supersedes a pending refresh, even when listener
+    // removal cancelled its timer before a newer codec arrived.
+    _replacePendingCodec(codec);
+    _nextImageCodec = null;
+    if (_codec != codec) _codec?.dispose();
     _codec = codec;
     _framesEmitted = 0;
     _isDecoding = false;
     // A frame still waiting from the previous codec must not be shown as part
     // of this one.
-    _nextFrame?.image.dispose();
-    _nextFrame = null;
+    _discardNextFrame();
 
     if (hasListeners) {
       _decodeNextFrameAndSchedule();
@@ -108,23 +131,32 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     _frameCallbackScheduled = false;
     if (!hasListeners || _nextFrame == null) return;
     if (_isFirstFrame() || _hasFrameDurationPassed(timestamp)) {
+      // Transfer ownership before callbacks can remove the last listener.
+      final frame = _nextFrame!;
+      final codec = _codec!;
+      _nextFrame = null;
+      final minimum = minFrameDuration;
+      _frameDuration =
+          minimum != null &&
+              frame.duration <= _browserZeroDelayThreshold &&
+              frame.duration < minimum
+          ? minimum
+          : frame.duration;
       _emitFrame(
-        ImageInfo(
-          image: _nextFrame!.image,
-          scale: _scale,
-          debugLabel: debugLabel,
-        ),
+        ImageInfo(image: frame.image, scale: _scale, debugLabel: debugLabel),
       );
       _shownTimestamp = timestamp;
-      _frameDuration = _nextFrame!.duration;
-      _nextFrame = null;
+      if (_disposed || _codec != codec) return;
       if (_framesEmitted % _codec!.frameCount == 0 && _nextImageCodec != null) {
         _switchToNewCodec();
       } else {
+        if (!hasListeners) return;
         final completedCycles = _framesEmitted ~/ _codec!.frameCount;
         if (_codec!.repetitionCount == -1 ||
             completedCycles <= _codec!.repetitionCount) {
           _decodeNextFrameAndSchedule();
+        } else {
+          _timer = null;
         }
       }
       return;
@@ -151,9 +183,8 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     try {
       frame = await codec.getNextFrame();
     } on Object catch (exception, stack) {
-      if (_codec == codec) {
-        _isDecoding = false;
-      }
+      if (_disposed || _codec != codec) return;
+      _isDecoding = false;
       reportError(
         context: ErrorDescription('resolving an image frame'),
         exception: exception,
@@ -163,16 +194,12 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
       );
       return;
     }
-    // A newer codec replaced this one while decoding; it resets _isDecoding.
-    if (_codec != codec) {
+    // Replacing the codec or disposing the completer invalidates this frame.
+    if (_disposed || _codec != codec) {
       frame.image.dispose();
       return;
     }
     _isDecoding = false;
-    if (__disposed) {
-      frame.image.dispose();
-      return;
-    }
     if (codec.frameCount == 1) {
       // This is not an animated image, just return it and don't schedule more
       // frames.
@@ -181,7 +208,7 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
       );
       return;
     }
-    _nextFrame?.image.dispose();
+    _discardNextFrame();
     _nextFrame = frame;
     _scheduleAppFrame();
   }
@@ -195,13 +222,13 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
   }
 
   void _emitFrame(ImageInfo imageInfo) {
-    setImage(imageInfo);
+    // Callbacks may synchronously activate a new codec and reset this count.
     _framesEmitted += 1;
+    setImage(imageInfo);
   }
 
   @override
   void addListener(ImageStreamListener listener) {
-    __hadAtLeastOneListener = true;
     if (!hasListeners && _codec != null) {
       if (_nextFrame != null) {
         // Show the frame decoded while nobody listened instead of skipping it.
@@ -219,56 +246,40 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     if (!hasListeners) {
       _timer?.cancel();
       _timer = null;
-      __maybeDispose();
     }
   }
 
-  int __keepAliveHandles = 0;
+  void _replacePendingCodec(ui.Codec? next) {
+    final previous = _nextImageCodec;
+    _nextImageCodec = next;
+    if (previous != next && previous != _codec) previous?.dispose();
+  }
+
+  void _discardNextFrame() {
+    _nextFrame?.image.dispose();
+    _nextFrame = null;
+  }
+
+  static void _disposeCodec(ui.Codec codec) => codec.dispose();
+
+  static void _ignoreCodecError(Object error, StackTrace stack) {}
 
   @override
-  ImageStreamCompleterHandle keepAlive() {
-    final delegateHandle = super.keepAlive();
-    return _MultiImageStreamCompleterHandle(this, delegateHandle);
-  }
-
-  void __maybeDispose() {
-    if (!__hadAtLeastOneListener ||
-        __disposed ||
-        hasListeners ||
-        __keepAliveHandles != 0) {
-      return;
-    }
-
-    __disposed = true;
-
-    _chunkSubscription?.onData(null);
+  void onDisposed() {
+    super.onDisposed();
+    _disposed = true;
+    _timer?.cancel();
+    _timer = null;
+    _discardNextFrame();
+    // Cancelling can drop a codec still being created by the producer. Drain
+    // late results with static callbacks so the stream cannot retain us.
+    _codecSubscription?.onData(_disposeCodec);
+    _codecSubscription?.onError(_ignoreCodecError);
+    _codecSubscription = null;
     _chunkSubscription?.cancel();
     _chunkSubscription = null;
-  }
-}
-
-class _MultiImageStreamCompleterHandle implements ImageStreamCompleterHandle {
-  _MultiImageStreamCompleterHandle(this._completer, this._delegateHandle) {
-    _completer!.__keepAliveHandles += 1;
-  }
-
-  MultiImageStreamCompleter? _completer;
-  final ImageStreamCompleterHandle _delegateHandle;
-
-  /// Call this method to signal the [ImageStreamCompleter] that it can now be
-  /// disposed when its last listener drops.
-  ///
-  /// This method must only be called once per object.
-  @override
-  void dispose() {
-    assert(_completer != null);
-    assert(_completer!.__keepAliveHandles > 0);
-    assert(!_completer!.__disposed);
-
-    _delegateHandle.dispose();
-
-    _completer!.__keepAliveHandles -= 1;
-    _completer!.__maybeDispose();
-    _completer = null;
+    _replacePendingCodec(null);
+    _codec?.dispose();
+    _codec = null;
   }
 }
